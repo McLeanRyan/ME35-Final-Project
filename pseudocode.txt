@@ -1,0 +1,73 @@
+
+TAG_SIZE            = side length of AprilTag in cm
+CAR_TAG_ID          = tag on top of the car
+TARGET_TAG_ID       = tag placed on/next to the taped box
+ARRIVE_DIST         = 5 cm        # close enough = done
+TURN_ONLY_ANGLE     = 25°         # above this, rotate in place
+MAX_SPEED, MIN_SPEED = motor limits
+CONTROL_RATE        = ~20 Hz      # how often commands are sent
+LOST_TAG_LIMIT      = 5 frames    # stop if car tag missing this long
+
+1. CALIBRATION 
+function calibrate_camera():
+    build checkerboard object_points (known square size)
+        gray = grayscale(image)
+        found, corners = cv2.findChessboardCorners(gray)
+        if found:
+            corners = cv2.cornerSubPix(corners)
+            store object_points, corners
+    camera_matrix, dist_coeffs = cv2.calibrateCamera(...)
+    save to file
+
+2: POSE FROM APRILTAG (solvePnP)
+Middle of tag is 0, 0, so corners are as such
+tag_corners_3d = [(-s/2, +s/2, 0), (+s/2, +s/2, 0),
+                  (+s/2, -s/2, 0), (-s/2, -s/2, 0)]    # tag's own frame
+
+function detect_tags(frame):
+    frame = cv2.undistort(frame, camera_matrix, dist_coeffs)
+    corners, ids = cv2.aruco.detectMarkers(frame, DICT_APRILTAG_36h11)
+    return dictionary {id: corners}
+
+function get_pose(tag_corners_2d):
+    ok, rvec, tvec = cv2.solvePnP(tag_corners_3d, tag_corners_2d,
+                                  camera_matrix, dist_coeffs,
+                                  flags=SOLVEPNP_IPPE_SQUARE)
+    R = cv2.Rodrigues(rvec)
+    return 4x4 transform T_cam_tag (rotation R, translation tvec)
+
+
+3: RELATIVE POSITION (target in the car's frame)
+Closed loop system so continuously looking at cars position and target position
+function compute_error(tags):
+    T_cam_car    = get_pose(tags[CAR_TAG_ID])
+    T_cam_target = get_pose(tags[TARGET_TAG_ID])    # target pose can be cached
+                                                    # since the box doesn't move
+    T_car_target = inverse(T_cam_car) @ T_cam_target
+
+    x, y, z = translation of T_car_target     # x forward, y left (define once!)
+    distance    = sqrt(x² + y²)               # ignore z for ground driving
+    angle_error = atan2(y, x)                 # + = target is to the left
+    return distance, angle_error
+
+
+4: CONTROLLER (closed-loop decision each cycle)
+
+function compute_command(distance, angle_error):
+    if distance < ARRIVE_DIST:
+        return STOP, ARRIVED
+
+    if abs(angle_error) > TURN_ONLY_ANGLE:
+        # rotate in place until roughly facing the target
+        turn_speed = clamp(Kp_turn * abs(angle_error), MIN_SPEED, MAX_SPEED)
+        left, right = (-turn_speed, +turn_speed) if angle_error > 0
+                      else (+turn_speed, -turn_speed)
+    else:
+        # drive forward while steering toward the target
+        forward = clamp(Kp_dist * distance, MIN_SPEED, MAX_SPEED)
+        steer   = Kp_steer * angle_error
+        left  = forward - steer
+        right = forward + steer
+
+    return (left, right), DRIVING
+
