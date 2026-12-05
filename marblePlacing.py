@@ -11,8 +11,7 @@ PASSWORD = secrets.PWD
 
 # MQTT settings
 MQTT_BROKER = secrets.mqtt_url
-# BROKER = "192.168.1.135"
-BROKER = "10.5.9.210"
+BROKER = 
 MQTT_PORT = secrets.port
 CLIENT_ID = "autoBot"
 TOPICS_PUB = "group3/image"
