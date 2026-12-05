@@ -73,7 +73,6 @@ def findColors():
 
 # spin thing and drop if it reads correct color 
 
-
 # payload = str(findColors())
 payload = json.dumps(findColors())
 # print(payload)
