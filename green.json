@@ -1,0 +1,18 @@
+{
+  "type": "lab",
+  "name": "green",
+  "tolerance": 3.0,
+  "l_min": 0,
+  "l_max": 255,
+  "clusters": [
+    {
+      "a": 119.1461,
+      "b": 163.5687,
+      "cov_aa": 11.2096,
+      "cov_ab": -6.3961,
+      "cov_bb": 9.5619,
+      "l_lo": 98,
+      "l_hi": 211
+    }
+  ]
+}

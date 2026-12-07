@@ -1,0 +1,18 @@
+{
+  "type": "lab",
+  "name": "purple",
+  "tolerance": 3.0,
+  "l_min": 0,
+  "l_max": 255,
+  "clusters": [
+    {
+      "a": 149.9114,
+      "b": 122.707,
+      "cov_aa": 8.1584,
+      "cov_ab": -5.924,
+      "cov_bb": 16.0754,
+      "l_lo": 20,
+      "l_hi": 148
+    }
+  ]
+}
