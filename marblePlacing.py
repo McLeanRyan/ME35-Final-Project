@@ -3,6 +3,7 @@ import time
 from umqtt.simple import MQTTClient
 import ssl
 import secrets, finalProjcolorindex, FinalProjDrive
+from knn_color_classifier import ColorClassifier
 from machine import Pin, PWM,  SoftI2C, ADC
 from time import ticks_diff, ticks_ms
 import veml6040
@@ -35,7 +36,7 @@ BROKER = "10.5.9.210"
 MQTT_PORT = secrets.port
 CLIENT_ID = "autoBot"
 TOPICS_PUB = ["group3/image", "camera/auto/turn", "camera/auto/drive"]# camera/auto/turn angle degrees
-TOPIC_SUB = ["group3/image", "camera/auto/turn", "camera/auto/drive"]
+TOPIC_SUB = ["group3/image", "camera/auto/turn", "camera/auto/drive", "milans/command"]
 PING_EVERY = 10  # seconds; detects a silently dead connection
 
 
@@ -44,7 +45,7 @@ slotState = [1] * 16
 fullSlotStateTotal = 16
 marbleStops = [0.53 + (i * (2.36 - 0.53)) / (16 - 1) for i in range(16)]
 wheelID = ["empty"] * 16
-
+dropZone = []
 
 #---------------------------------------------------------------------------------
 
@@ -123,7 +124,7 @@ colors_2d = []  # Shared variable your main loop can read
 #     print("First color:", colors_2d[0][0])
 # latest_command = none
 def sub_cb(topic, msg):
-    global colors_2d, command, message
+    global colors_2d, command, message, dropZone
 
     # Decode both topic and msg from bytes to strings
     topic_str = topic.decode("utf-8")
@@ -141,6 +142,9 @@ def sub_cb(topic, msg):
         message = msg_str
         command = "drive"
         print("Received command:", command)
+    elif topic_str == "milans/command":
+        dropZone = json.loads(msg_str)
+        print(dropZone)
         
     else:
         print(f"Unhandled topic {topic_str}: {msg_str}")
@@ -226,62 +230,11 @@ def increaseIndex():
         marbleIndex = marbleIndex + 1
     else:
         marbleIndex = 0
-    
-# old code logic
-# #-----------------------------------------------------------------------------------------
-# # check if the marble matches the needed color for the image 
-# def sortMarbles(color, col):
-#     global slotState
-#     global marbleIndex
-#     global marbleStops
-# #             if there is a marble in the slot and something to look at
-#     if slotState[marbleIndex] == 1:
-#         print("sensing: ", sensing(), "color: ", color)
-# #         correct marble image match - drop marble
-#         if sensing() == color:
-#             print("match")
-# #             print("marble slots: ", slotState)
-# #           move to drop off marble
-#             servoCircle.duty_u16(int(marbleStops[marbleIndex + 3 + col]*65535/20))
-# #             open arm
-#             time.sleep(1)
-#             servo3.duty_u16(int(2.5*65535/20))
-#             time.sleep(1)
-#             servo3.duty_u16(int(0.5*65535/20))
-#             time.sleep(1)
-#             servo3.duty_u16(int(2.5*65535/20))
-#                                      
-# #           slot now empty and shouldnt be checked again
-#             slotState[marbleIndex] = 0
-# #           moving to next marble
-#             increaseIndex()
-#                  
-#             servoCircle.duty_u16(int(marbleStops[marbleIndex]*65535/20))
-#             time.sleep(1)
-# 
-# #       wrong marble but we havent looked at all marbles 
-#         elif marbleIndex < 15:
-# #             rotate
-#             servoCircle.duty_u16(int(marbleStops[marbleIndex]*65535/20))
-#             time.sleep(1)
-#             print("no match")
-#             print(slotState)
-#             increaseIndex()
-#             sortMarbles(color, col)
-# #        looked at all the marbe options and none work
-#         else:
-#             print("hi")
-#             increaseIndex()
-#             sortMarbles(color, col)
-# #             return "oh no"
-# #             get new marbles we are out 
-# 
-# 
+ 
+
 # #---------------------------------------------------------------------------------
 def sortMarbles(color, col):
     global wheelID
-#     global slotState
-#     global fullSlotStateTotal
     for i in range(16):
 #         if slotState[i] == 1:
         if wheelID[i] == color:
@@ -309,7 +262,7 @@ def sortMarbles(color, col):
 #                 fullSlotStateTotal = fullSlotStateTotal - 1
 
 
-
+    
 # Servo Setup
 
 def servoSetup():
@@ -324,20 +277,21 @@ def servoSetup():
     servoCircle.duty_u16(int((marbleStops[0] + .3)*65535/20))
     servoGate.duty_u16(int(0.5*65535/20))
     time.sleep(1)
-    #     servoGate.duty_u16(int(1.2*65535/20))
-#     time.sleep(2)
-#     servoGate.duty_u16(int(0.5*65535/20))
-# while True:
-#     for i in range(16):
-#         servoCircle.duty_u16(int(marbleStops[i]*65535/20))
-#         time.sleep(2)
 
-#     sensing()
-servoSetup()
-# dumpColors()
+def move():
+    client.check_msg()
+    time.sleep(1) 
+    if command == "drive":
+        FinalProjDrive.forward(message)
+    elif command == "turn":
+        FinalProjDrive.hard_right()
+
+
 if connect_wifi():
     client = mqtt_connect()
     if client:
+#         receive the marbles
+
         while True:
             try:
                 client.check_msg()
@@ -353,6 +307,25 @@ if connect_wifi():
         print("identifying wheel")
         identifyWheel()
         wheelID = ["blue", "yellow", "yellow", "blue", "black", "black", "blue", "yellow", "yellow", "blue", "black", "black", "blue", "yellow", "yellow", "blue", "black", "black", "blue", "yellow", "yellow"]
+       # go to a drop marble
+#        wait for Milan to send marble zone locations 
+        while dropZone == []:
+            client.check_msg()
+            time.sleep(1)
+#         while no ack from Ryan
+        move()
+        sortMarbles(dropZone["A"])
+#         # go to b drop
+#         #         while no ack from Ryan
+        move()
+        sortMarbles(dropZone["B"])
+        # go to c drop
+#         while no ack from Ryan
+        move()
+        sortMarbles(dropZone["C"])
+        
+        
+        # paint image
         if countList(colors_2d) == True:
             for row in range(len(colors_2d)):
                 for col in range(len(colors_2d)):
@@ -363,21 +336,15 @@ if connect_wifi():
             print("dumping colors")
 #             dumpColors()
 #             get driving commands
-    while True:
+#     while True:
 #         tell camera done with da image
-        client.check_msg()
-        time.sleep(1)
-        if command == "drive":
-            FinalProjDrive.forward(message)
-        elif command == "turn":
-            FinalProjDrive.hard_right()
-#         print("hi:)
-#         time.sleep(5)
+       
 #         
 # 
 
 
         
             
+
 
 
