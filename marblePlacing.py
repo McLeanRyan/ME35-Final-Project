@@ -29,14 +29,19 @@ servoGate = PWM(Pin(23), freq=50, duty_u16=0)
 SSID = secrets.SSID
 PASSWORD = secrets.PWD
 
-# MQTT settings
-MQTT_BROKER = secrets.mqtt_url
-# BROKER = "192.168.1.135"
-BROKER = "10.5.9.210"
+# # MQTT settings
 MQTT_PORT = secrets.port
 CLIENT_ID = "autoBot"
-TOPICS_PUB = ["group3/image", "camera/auto/turn", "camera/auto/drive"]# camera/auto/turn angle degrees
-TOPIC_SUB = ["group3/image", "camera/auto/turn", "camera/auto/drive", "milans/command"]
+CAMERA_BROKER = "10.5.9.210"     # Ryan: image, turn, drive, drop, complete
+# CAMERA_BROKER = "10.5.15.204"     # Ryan: image, turn, drive, drop, complete
+MILAN_BROKER  = "10.5.9.210"      # Milan: zone specs
+
+CAMERA_TOPICS = ["camera/auto/image", "camera/auto/turn",
+                 "camera/auto/drive", "camera/auto/drop"]
+MILAN_TOPICS  = ["milan/command"]
+
+
+
 PING_EVERY = 10  # seconds; detects a silently dead connection
 
 
@@ -46,10 +51,14 @@ fullSlotStateTotal = 16
 marbleStops = [0.53 + (i * (2.36 - 0.53)) / (16 - 1) for i in range(16)]
 wheelID = ["empty"] * 16
 dropZone = []
-
-#---------------------------------------------------------------------------------
-
+command = 10
+message = "0, 0"
+dropAck = False
+newMove = False
+messagePub = b"1"
+#------------------------------------------------------------------------------------------------
 # COLOR SENSNG
+#-------------------------------------------------------------------------------------------------
 
 sensor = veml6040.VEML6040(i2c)
 sensor.trigger_measurement()
@@ -92,8 +101,9 @@ def sensing():
             return "inconclusive"
             time.sleep(1)
         time.sleep(0.1)
-#---------------------------------------------------------------------------------
+#-------------------------------------------------------------------------------------------------
 # WIFI
+#-------------------------------------------------------------------------------------------------
 def connect_wifi():
     wlan = network.WLAN(network.STA_IF)
     wlan.active(True)
@@ -112,73 +122,93 @@ def connect_wifi():
         print("WiFi connection failed!")
         return False
 
-#---------------------------------------------------------------------------------
-
+#------------------------------------------------------------------------------------------------------
 # MQTT SUBSCRIPTION AND GRID INPUT
-colors_2d = []  # Shared variable your main loop can read
-# get message and decode the MQTT published message to grid of strings
-# def sub_cb(topic, msg):
-#     # msg is received as bytes: b'[["blue", "yellow", "yellow"], ...]'
-#     global colors_2d
-#     colors_2d = json.loads(msg.decode('utf-8'))
-#     print("First color:", colors_2d[0][0])
-# latest_command = none
-def sub_cb(topic, msg):
-    global colors_2d, command, message, dropZone
+#----------------------------------------------------------------------------------------------------
 
-    # Decode both topic and msg from bytes to strings
+colors_2d = []  # Shared variable your main loop can read
+moveQueue = []
+
+def sub_cb(topic, msg):
+    global colors_2d, dropZone, dropAck
+    print("RAW:", topic, msg)
     topic_str = topic.decode("utf-8")
     msg_str = msg.decode("utf-8")
 
-    if topic_str == "group3/image":
+    if topic_str == "camera/auto/image":
         colors_2d = json.loads(msg_str)
-        print("First color:", colors_2d[0][0])
-
     elif topic_str == "camera/auto/turn":
-        message = msg_str
-        command = "turn"
-        print("Received command:", command)
+        moveQueue.append(("turn", msg_str))
     elif topic_str == "camera/auto/drive":
-        message = msg_str
-        command = "drive"
-        print("Received command:", command)
-    elif topic_str == "milans/command":
+        moveQueue.append(("drive", msg_str))
+    elif topic_str == "camera/auto/drop":
+        dropAck = (msg_str.strip() == "1")
+    elif topic_str == "milan/command":
         dropZone = json.loads(msg_str)
-        print(dropZone)
-        
     else:
         print(f"Unhandled topic {topic_str}: {msg_str}")
 
-def mqtt_connect():
+    if len(moveQueue) > 10:        # don't let a backlog grow forever
+        moveQueue.pop(0)
+
+def mqtt_connect(client_id, broker, topics, port=None):
     try:
         client = MQTTClient(
-            client_id=CLIENT_ID,
-            server=BROKER,
-#             server=MQTT_BROKER,
+            client_id=client_id,
+            server=broker,
             port=MQTT_PORT,
-            ssl_params={'server_hostname': MQTT_BROKER}  # Important for certificate validation
         )
         client.set_callback(sub_cb)
         client.connect()
-#         client.subscribe(TOPIC_SUB) # change this to the topic you want to subscribe
-        for topic in TOPIC_SUB:
-            client.subscribe(topic.encode("utf-8"))
-#         client.subscribe(TOPIC_SUB.encode("utf-8"))
-        
-
-        
-        print("MQTT Connected successfully!")
+        for t in topics:
+            client.subscribe(t.encode("utf-8"))
+        print("MQTT connected to", broker)
         return client
-    except OSError as e:
-        print(f"MQTT Connection failed: {e}")
-        return None
     except Exception as e:
-        print(f"Unexpected error: {e}")
+        print("MQTT connection to", broker, "failed:", repr(e))
         return None
-#  ---------------------------------------------------------------------------
+    
+def wait_for(clients, condition, label="", timeout_s=None, on_tick=None):
+    start = ticks_ms()
+    last = start
+    while not condition():
+        for c in clients:
+            try:
+                c.check_msg()
+            except Exception as e:
+                print("check_msg error:", repr(e))
+        if on_tick:
+            on_tick()
+        time.sleep_ms(10)
+        now = ticks_ms()
+        if ticks_diff(now, last) > 2000:
+            print("waiting for", label)
+            last = now
+        if timeout_s and ticks_diff(now, start) > timeout_s * 1000:
+            print("timeout waiting for", label)
+            return False
+    return True
+def execute_move(kind, value):
+    parts = value.strip("()[] ").split(",")
+    if kind == "drive":
+        FinalProjDrive.drive(int(float(parts[0])), int(float(parts[1])))
+    elif kind == "turn":
+        print("turn", float(parts[0]))   # call your turn function here
+
+def service_motion():
+    if moveQueue:
+        kind, value = moveQueue.pop(0)
+        try:
+            execute_move(kind, value)
+        except Exception as e:
+            print("move failed:", repr(value), repr(e))
+#-------------------------------------------------------------------------------------------------
+# Marble helper functions
+#-------------------------------------------------------------------------------------------------
 def identifyWheel():
     global wheelID
     for i in range(16):
+        print(i)
         wheelID[i] = sensing()
         time.sleep(1)
         servoCircle.duty_u16(int(marbleStops[i]*65535/20))
@@ -261,10 +291,11 @@ def sortMarbles(color, col):
             wheelID[i] = "empty"
 #                 fullSlotStateTotal = fullSlotStateTotal - 1
 
-
+# -------------------------------------------------------------------------------------------------------------
+# servos, Motors, and movement
+# -------------------------------------------------------------------------------------------------------------
     
 # Servo Setup
-
 def servoSetup():
     print("Set angle 1")
     servo1.duty_u16(int(2.5*65535/20))
@@ -277,74 +308,61 @@ def servoSetup():
     servoCircle.duty_u16(int((marbleStops[0] + .3)*65535/20))
     servoGate.duty_u16(int(0.5*65535/20))
     time.sleep(1)
-
-def move():
-    client.check_msg()
-    time.sleep(1) 
-    if command == "drive":
-        FinalProjDrive.forward(message)
-    elif command == "turn":
-        FinalProjDrive.hard_right()
-
-
-if connect_wifi():
-    client = mqtt_connect()
-    if client:
-#         receive the marbles
-
-        while True:
-            try:
-                client.check_msg()
-                time.sleep(1)
-            except Exception as e:
-                print(f"Checking message failed: {e}")
-        while len(colors_2d) < 2:
-            try:
-                client.check_msg()
-                time.sleep(1)
-            except Exception as e:
-                print(f"Checking message failed: {e}")
-        print("identifying wheel")
-        identifyWheel()
-        wheelID = ["blue", "yellow", "yellow", "blue", "black", "black", "blue", "yellow", "yellow", "blue", "black", "black", "blue", "yellow", "yellow", "blue", "black", "black", "blue", "yellow", "yellow"]
-       # go to a drop marble
-#        wait for Milan to send marble zone locations 
-        while dropZone == []:
-            client.check_msg()
-            time.sleep(1)
-#         while no ack from Ryan
-        move()
-        sortMarbles(dropZone["A"])
-#         # go to b drop
-#         #         while no ack from Ryan
-        move()
-        sortMarbles(dropZone["B"])
-        # go to c drop
-#         while no ack from Ryan
-        move()
-        sortMarbles(dropZone["C"])
-        
-        
-        # paint image
-        if countList(colors_2d) == True:
-            for row in range(len(colors_2d)):
-                for col in range(len(colors_2d)):
-    #                 print(colors_2d[row][col])
-                    sortMarbles(colors_2d[row][col], col)
-        else:
-#             dump colors and start again
-            print("dumping colors")
-#             dumpColors()
-#             get driving commands
-#     while True:
-#         tell camera done with da image
-       
-#         
-# 
+    
+def run_zone(camClient, clients, zone, col):
+    global dropAck
+    dropAck = False
+    ok = wait_for(clients, lambda: dropAck,
+                  label=f"drop ack {zone}",
+                  on_tick=service_motion,
+                  timeout_s=120)
+    FinalProjDrive.drive(0, 0)
+    moveQueue.clear()
+    if not ok:
+        return False
+    sortMarbles(dropZone[zone], col)
+    camClient.publish("camera/auto/complete", b"1")
+    return True
 
 
-        
+def main():
+    global wheelID
+    servoSetup()
+    if not connect_wifi():
+        return
+
+    camClient   = mqtt_connect(b"autoBot-cam",   CAMERA_BROKER, CAMERA_TOPICS)
+    milanClient = mqtt_connect(b"autoBot-milan", MILAN_BROKER,  MILAN_TOPICS)
+    if not (camClient and milanClient):
+        print("need both brokers, aborting")
+        return
+    clients = [camClient, milanClient]
+
+    wait_for(clients, lambda: len(colors_2d) >= 2, "image")
+#     identifyWheel()                 # see note below
+    wait_for(clients, lambda: dropZone != [], "dropZone")
+
+    for col, zone in enumerate(["A", "B", "C"]):
+        print("going to zone", zone)
+        if not run_zone(camClient, clients, zone, col):
+            print("aborting at zone", zone)
+            break
+
+    camClient.publish("camera/auto/complete", messagePub)
+    if countList(colors_2d):
+        for r, row in enumerate(colors_2d):
+            for c, cell in enumerate(row):
+                sortMarbles(cell, c, limit=1)
+    else:
+        print("dumping colors")
+        dumpColors()
+
+if __name__ == "__main__":
+    main()
             
+                
+
+
 
 
 
