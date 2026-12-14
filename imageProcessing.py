@@ -6,15 +6,16 @@ import time
 import paho.mqtt.client as mqtt
 import json
 
-# BROKER = "10.5.9.210"
-BROKER = "192.168.1.135"
+BROKER = "10.5.9.210"
+# BROKER = "192.168.1.135"
 PORT = 1883
-TOPIC = "group3/image"
+TOPIC = "camera/auto/image"
 
 colors = { 
-    "yellow" : [243, 219, 138], #bgr
-    "black" : [62, 62, 62],
-    "blue" : [156, 211, 244],
+    "black" : [27, 27, 27],
+    "blue" : [24, 24, 255],
+    "green" :[27, 255, 27], 
+    "red": [255, 24, 24]
 }
 
 
@@ -23,7 +24,7 @@ def findColors():
 
     # Load image (OpenCV loads in BGR by default)
     # image = cv2.imread("goal.jpg")
-    image = cv2.imread("zones.png")
+    image = cv2.imread("goal.jpg")
     # maybe optional
     img_bgr = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
