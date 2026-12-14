@@ -8,6 +8,7 @@
 #              camera/rc/drive   [x, y]   joystick, each -100..100 (x = right, y = forward)
 #              camera/rc/intake  "up" / "down"
 #              camera/rc/hatch   "open" / "close"  (the hatch button toggles)
+#              camera/controller/go  "1"      (clicking the joystick)
 
 import network
 import time
@@ -30,9 +31,9 @@ JOY_Y_SIGN = 1              # set to -1 if pushing forward gives negative y
 DEADZONE = 8                # values within +/- this count as 0 (stick doesn't rest exactly centered)
 JOY_SPAN = 17000            # raw distance from center to full tilt. The Grove Thumb Joystick only
                             # covers about 20-78% of the range, so full tilt is ~17000 from center,
-                            # not ~32000. Grows automatically if the stick goes further.
+                            # not ~32000. If full tilt gives less than 100, lower this.
 JOY_PRESS_LEVEL = 62000     # Grove: clicking the stick drives X to maximum. Raw X above this
-                            # is treated as a click, not "full right".
+                            # is treated as a click (sends go), not "full right".
 
 #Timing
 LOOP_MS = 20                # how often to read the controls
@@ -51,6 +52,7 @@ CLIENT_ID = "RC_CONTROLLER"             # must differ from every other device on
 TOPIC_DRIVE = "camera/rc/drive"
 TOPIC_INTAKE = "camera/rc/intake"
 TOPIC_HATCH = "camera/rc/hatch"
+TOPIC_GO = "camera/controller/go"           # sent as "1" when the joystick is clicked
 
 joy_x = ADC(Pin(JOY_X_PIN))
 joy_y = ADC(Pin(JOY_Y_PIN))
@@ -76,17 +78,13 @@ def read_center(adc):
 
 
 # axis_value()
-# Inputs: raw - axis reading, center - its resting reading, axis - "x" or "y", sign - 1 or -1
+# Inputs: raw - axis reading, center - its resting reading, sign - 1 or -1
 # Outputs: position from -100 to 100
-# Description: Scale the reading so full tilt is +/-100. The scale (span) starts at JOY_SPAN and
-#              grows if the stick is pushed further than that.
-span = {"x": JOY_SPAN, "y": JOY_SPAN}
-
-def axis_value(raw, center, axis, sign):
-    offset = raw - center
-    if abs(offset) > span[axis]:
-        span[axis] = abs(offset)
-    value = offset * 100 // span[axis]
+# Description: Scale the reading so full tilt (JOY_SPAN from center) is +/-100. The scale is
+#              fixed: a growing scale would shrink after every click, when X briefly passes
+#              through high readings on its way to maximum.
+def axis_value(raw, center, sign):
+    value = (raw - center) * 100 // JOY_SPAN
     value = max(-100, min(100, value)) * sign
     if abs(value) <= DEADZONE:
         return 0
@@ -95,16 +93,14 @@ def axis_value(raw, center, axis, sign):
 
 # read_joystick()
 # Inputs: None
-# Outputs: [x, y], each -100..100
-# Description: Read both axes. A click (X jumps to maximum) gives x = 0, so clicking the
-#              stick doesn't make the robot turn.
+# Outputs: ([x, y] each -100..100, clicked)
+# Description: Read both axes. A click (X jumps to maximum) is reported as clicked = True,
+#              with x = 0 so clicking the stick doesn't make the robot turn.
 def read_joystick():
     raw_x, raw_y = joy_x.read_u16(), joy_y.read_u16()
-    if raw_x >= JOY_PRESS_LEVEL:
-        x = 0
-    else:
-        x = axis_value(raw_x, center_x, "x", JOY_X_SIGN)
-    return [x, axis_value(raw_y, center_y, "y", JOY_Y_SIGN)]
+    clicked = raw_x >= JOY_PRESS_LEVEL
+    x = 0 if clicked else axis_value(raw_x, center_x, JOY_X_SIGN)
+    return [x, axis_value(raw_y, center_y, JOY_Y_SIGN)], clicked
 
 
 # connect_wifi()
@@ -157,6 +153,7 @@ def send(client, topic, message):
 # Each pass reads the joystick and buttons:
 #   - drive [x, y] is sent when it changes, and at least every HEARTBEAT_MS
 #   - each button sends its command once per press (on press, not while held)
+#   - clicking the joystick sends camera/controller/go 1, once per click
 
 center_x = read_center(joy_x)
 center_y = read_center(joy_y)
@@ -173,6 +170,7 @@ def main():
         {"pin": intake_down_button, "name": "intake down", "was_pressed": False, "last_press": 0},
         {"pin": hatch_button, "name": "hatch", "was_pressed": False, "last_press": 0},
     ]
+    click = {"was_pressed": False, "last_press": 0}   # joystick click, handled like a button
 
     while True:
         if not connect_wifi():
@@ -191,7 +189,7 @@ def main():
                 now = time.ticks_ms()
 
                 # 1. Joystick -> drive
-                drive = read_joystick()
+                drive, clicked = read_joystick()
                 since_sent = time.ticks_diff(now, last_sent)
                 if (drive != last_drive and since_sent >= MIN_SEND_MS) or since_sent >= HEARTBEAT_MS:
                     client.publish(TOPIC_DRIVE, json.dumps(drive))
@@ -214,7 +212,14 @@ def main():
                             send(client, TOPIC_HATCH, "open" if hatch_open else "close")
                     b["was_pressed"] = pressed
 
-                # 3. Keep the connection alive
+                # 3. Joystick click -> go (once per click)
+                if clicked and not click["was_pressed"] and \
+                        time.ticks_diff(now, click["last_press"]) >= DEBOUNCE_MS:
+                    click["last_press"] = now
+                    send(client, TOPIC_GO, "1")
+                click["was_pressed"] = clicked
+
+                # 4. Keep the connection alive
                 if time.ticks_diff(now, last_ping) >= PING_EVERY_MS:
                     client.ping()
                     last_ping = now
