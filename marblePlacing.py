@@ -15,7 +15,6 @@ DEBOUNCE_MS = 200
 #importing color sensor library
 
 
-
 # servos
 servo1 = PWM(Pin(4), freq=50, duty_u16=0)
 servo2 = PWM(Pin(5), freq=50, duty_u16=0)
@@ -30,6 +29,7 @@ SSID = secrets.SSID
 PASSWORD = secrets.PWD
 
 # # MQTT settings
+
 MQTT_PORT = secrets.port
 CLIENT_ID = "autoBot"
 CAMERA_BROKER = "10.5.9.210"     # Ryan: image, turn, drive, drop, complete
@@ -37,11 +37,8 @@ CAMERA_BROKER = "10.5.9.210"     # Ryan: image, turn, drive, drop, complete
 MILAN_BROKER  = "10.5.9.210"      # Milan: zone specs
 
 CAMERA_TOPICS = ["camera/auto/image", "camera/auto/turn",
-                 "camera/auto/drive", "camera/auto/drop"]
+                 "camera/auto/drive", "camera/auto/drop", "openmv/test"]
 MILAN_TOPICS  = ["milan/command"]
-
-
-
 PING_EVERY = 10  # seconds; detects a silently dead connection
 
 
@@ -56,51 +53,41 @@ message = "0, 0"
 dropAck = False
 newMove = False
 messagePub = b"1"
+camColors = []
 #------------------------------------------------------------------------------------------------
 # COLOR SENSNG
 #-------------------------------------------------------------------------------------------------
 
-sensor = veml6040.VEML6040(i2c)
-sensor.trigger_measurement()
+SETTLE_MS = 50
 
-def k_nearest_neighbor(x,y,z, data, k = 5):
-    distances = []
-    for index, d in enumerate(data):
-        dist = math.sqrt((x-d[0])**2+(y-d[1])**2+(z-d[2])**2)
-        distances.append([dist,d[3]])
-    
-    distances.sort()
-    distances = distances[:k] #get k distances
-    classes = []
-    for dist in distances:
-        classes.append(dist[1])
-#     print("k classes", classes)
-    most_number_of_closest_classes = max(set(classes), key = classes.count)
-    print("max classes ", most_number_of_closest_classes)
-    
-    return most_number_of_closest_classes
 
-def sensing():       
-    while True:
-        red, green, blue, white = sensor.read_rgbw()
-        
-        what_class = k_nearest_neighbor(red, green, blue,  finalProjcolorindex.data, 10)
-        print(what_class)
-        if what_class == "red":
-            return "red"
-            time.sleep(1)
-        elif what_class == "green": 
-            return "green"
-            time.sleep(1)
-        elif what_class == "blue":
-            return "blue"
-            time.sleep(1)
-        elif what_class == "black":
-            return "black"
+def read_cam_sample(clients, timeout_s=3):
+    start = camSeq
+    if not wait_for(clients, lambda: camSeq != start, "camera sample", timeout_s):
+        return None
+    return camColors
+
+def vote_slot(clients, samples=9, min_valid=5):
+    votes, valid = {}, 0
+    for _ in range(samples):
+        seen = read_cam_sample(clients)
+        if seen is None:
+            continue
+        seen = set(str(c).lower() for c in seen)
+        if len(seen) == 0:
+            c = "empty"
+        elif len(seen) == 1:
+            c = list(seen)[0]
         else:
-            return "inconclusive"
-            time.sleep(1)
-        time.sleep(0.1)
+            continue                  # "blue AND black" = ambiguous, no vote
+        votes[c] = votes.get(c, 0) + 1
+        valid += 1
+    if valid < min_valid:
+        return "inconclusive", votes
+    best = max(votes, key=votes.get)
+    if votes[best] * 2 > valid:       # strict majority of valid samples
+        return best, votes
+    return "inconclusive", votes
 #-------------------------------------------------------------------------------------------------
 # WIFI
 #-------------------------------------------------------------------------------------------------
@@ -128,9 +115,9 @@ def connect_wifi():
 
 colors_2d = []  # Shared variable your main loop can read
 moveQueue = []
-
+camSeq = 0         
 def sub_cb(topic, msg):
-    global colors_2d, dropZone, dropAck
+    global colors_2d, dropZone, dropAck, camColors, camSeq
     print("RAW:", topic, msg)
     topic_str = topic.decode("utf-8")
     msg_str = msg.decode("utf-8")
@@ -143,6 +130,10 @@ def sub_cb(topic, msg):
         moveQueue.append(("drive", msg_str))
     elif topic_str == "camera/auto/drop":
         dropAck = (msg_str.strip() == "1")
+    elif topic_str == "openmv/test":
+        camColors = json.loads(msg.decode('utf-8'))
+#         camColors = json.loads(msg_str)
+        camSeq += 1
     elif topic_str == "milan/command":
         dropZone = json.loads(msg_str)
     else:
@@ -151,6 +142,29 @@ def sub_cb(topic, msg):
     if len(moveQueue) > 10:        # don't let a backlog grow forever
         moveQueue.pop(0)
 
+# def mqtt_connect():
+#     try:
+#         client = MQTTClient(
+#             client_id=CLIENT_ID,
+#             server=BROKER,
+# #             server=MQTT_BROKER,
+#             port=MQTT_PORT,
+#             ssl_params={'server_hostname': MQTT_BROKER}  # Important for certificate validation
+#         )
+#         client.set_callback(sub_cb)
+#         client.connect()
+# #         client.subscribe(TOPIC_SUB) # change this to the topic you want to subscribe
+#         for topic in TOPIC_SUB:
+#             client.subscribe(topic.encode("utf-8"))
+# #         client.subscribe(TOPIC_SUB.encode("utf-8"))
+#         print("MQTT Connected successfully!")
+#         return client
+#     except OSError as e:
+#         print(f"MQTT Connection failed: {e}")
+#         return None
+#     except Exception as e:
+#         print(f"Unexpected error: {e}")
+#         return None
 def mqtt_connect(client_id, broker, topics, port=None):
     try:
         client = MQTTClient(
@@ -205,21 +219,39 @@ def service_motion():
 #-------------------------------------------------------------------------------------------------
 # Marble helper functions
 #-------------------------------------------------------------------------------------------------
-def identifyWheel():
+def identifyWheel(clients, samples=3):
     global wheelID
     for i in range(16):
-        print(i)
-        wheelID[i] = sensing()
-        time.sleep(1)
-        servoCircle.duty_u16(int(marbleStops[i]*65535/20))
-        time.sleep(1)
+        servoCircle.duty_u16(int(marbleStops[i] * 65535 / 20))
+        time.sleep_ms(50)
+
+        votes = {}
+        for _ in range(samples):
+            seq = camSeq
+            if not wait_for(clients, lambda: camSeq != seq, "camera sample", 3):
+                continue                      # no new message, skip this sample
+            seen = [str(c).lower() for c in camColors]
+
+            if "blue" in seen:                # blue+black together counts as blue
+                vote = "blue"
+            elif seen:
+                vote = seen[0]
+            else:
+                vote = "empty"
+            votes[vote] = votes.get(vote, 0) + 1
+
+        wheelID[i] = max(votes, key=votes.get) if votes else "inconclusive"
+        print("slot", i, "->", wheelID[i], votes)
+
+
+
 def countList(colors):
     blackID, greenID, blueID, redID = 0, 0, 0, 0
     black, green, blue, red = 0, 0, 0, 0
     global wheelID
     for row in range(len(colors)):
         for col in range(len(colors)):
-            print(colors[row][col])
+#             print(colors[row][col])
             if colors[row][col] == 'black':
                 black = black + 1
             elif colors[row][col] == 'green':
@@ -238,10 +270,12 @@ def countList(colors):
             blueID = blueID + 1
         elif wheelID[j] == 'red':
             redID = redID + 1
-    print(black, blackID, green, greenID, blue, blueID)
+#     print(black, blackID, green, greenID, blue, blueID)
     if (black <= blackID) and (green <= greenID) and (blue <= blueID) and(red <= redID):
+        print("true")
         return True
     else:
+        print("false")
         return False
 def dumpColors():
     servo1.duty_u16(int(1.88*65535/20))
@@ -263,33 +297,38 @@ def increaseIndex():
  
 
 # #---------------------------------------------------------------------------------
-def sortMarbles(color, col):
-    global wheelID
-    for i in range(16):
-#         if slotState[i] == 1:
-        if wheelID[i] == color:
-        #     move to drop off marble
-            if (i + 3 + col) > 15:
-                servoCircle.duty_u16(int(marbleStops[i]*65535/20))
-            else:
-                servoCircle.duty_u16(int(marbleStops[i + 3 + col]*65535/20))
-        #            open arm
-            servoToOpen = servo1
-            if col == 1:
-                servoToOpen = servo2
-            elif col == 2:
-                servoToOpen = servo3
-                
-            time.sleep(1)
-            servoToOpen.duty_u16(int(2.5*65535/20))
-            time.sleep(1)
-            servoToOpen.duty_u16(int(2.3*65535/20))
-            time.sleep(1)
-            servoToOpen.duty_u16(int(2.5*65535/20))
-#                 slotState[i] = 0
+CHUTE_OFFSET = 3
+OPEN   = (2.3, 2.2, 2.23)     # per-servo open duty (ms), adjust
+CLOSED = (2.5, 2.5, 2.5)
 
-            wheelID[i] = "empty"
-#                 fullSlotStateTotal = fullSlotStateTotal - 1
+def goto(stop_index):
+    servoCircle.duty_u16(int(marbleStops[stop_index] * 65535 / 20))
+
+def sortMarbles(color, chute, limit=None):
+    servo = (servo1, servo2, servo3)[chute % 3]
+    k = chute % 3
+    dropped = 0
+    for i in range(16):
+        if wheelID[i] != color:
+            continue
+        target = i + CHUTE_OFFSET + k
+        if target > 15:
+            target = i - CHUTE_OFFSET + k     # or % 16 if the wheel is continuous 360
+            if target < 0:
+                print("slot", i, "can't reach chute", k)
+                continue
+        goto(target)
+        time.sleep(1)
+        servo.duty_u16(int(OPEN[k] * 65535 / 20))
+        time.sleep(1)
+        servo.duty_u16(int(CLOSED[k] * 65535 / 20))
+        time.sleep(0.5)
+        wheelID[i] = "empty"
+        dropped += 1
+        if limit and dropped >= limit:
+            break
+    print("sortMarbles", color, "chute", k, "dropped", dropped)
+    return dropped
 
 # -------------------------------------------------------------------------------------------------------------
 # servos, Motors, and movement
@@ -298,17 +337,19 @@ def sortMarbles(color, col):
 # Servo Setup
 def servoSetup():
     print("Set angle 1")
-    servo1.duty_u16(int(2.5*65535/20))
-    time.sleep(.5)
-    servo2.duty_u16(int(2.5*65535/20))
-    time.sleep(.5)
-    servo3.duty_u16(int(2.5*65535/20))
-    time.sleep(.5)
+#     servo1.duty_u16(int(2.5*65535/20))
+#     time.sleep(1)
+#     servo2.duty_u16(int(2.5*65535/20))
+#     time.sleep(1)
+#     servo3.duty_u16(int(2.23*65535/20))
+#     time.sleep(1)
 
-    servoCircle.duty_u16(int((marbleStops[0] + .3)*65535/20))
+    servoCircle.duty_u16(int((marbleStops[0])*65535/20))
+    time.sleep(1)
     servoGate.duty_u16(int(0.5*65535/20))
     time.sleep(1)
-    
+
+
 def run_zone(camClient, clients, zone, col):
     global dropAck
     dropAck = False
@@ -326,41 +367,59 @@ def run_zone(camClient, clients, zone, col):
 
 
 def main():
-    global wheelID
-    servoSetup()
+    global colors_2d
+    servo1.duty_u16(int(2.5*65535/20))
+    time.sleep(1)
+    servo2.duty_u16(int(2.5*65535/20))
+    time.sleep(1)
+    servo3.duty_u16(int(2.23*65535/20))
+    time.sleep(1)
+    global wheelID, camColors
+#     servoSetup()
     if not connect_wifi():
         return
 
-    camClient   = mqtt_connect(b"autoBot-cam",   CAMERA_BROKER, CAMERA_TOPICS)
+    camClient = mqtt_connect(b"autoBot-cam",   CAMERA_BROKER, CAMERA_TOPICS)
     milanClient = mqtt_connect(b"autoBot-milan", MILAN_BROKER,  MILAN_TOPICS)
     if not (camClient and milanClient):
         print("need both brokers, aborting")
         return
     clients = [camClient, milanClient]
-
     wait_for(clients, lambda: len(colors_2d) >= 2, "image")
-#     identifyWheel()                 # see note below
+    
+#     identifyWheel(clients)
+    wheelID =  ["red", "blue", "green", "green", "green", "red", "blue", "black", "green", "red", "blue", "black", "green", "red", "blue", "black", "green", "green"]
+    while not countList(colors_2d):
+        print("bad")
+        dumpColors()
+        time.sleep(5)
+        identifyWheel(clients)
+        
+    
+    
     wait_for(clients, lambda: dropZone != [], "dropZone")
 
     for col, zone in enumerate(["A", "B", "C"]):
         print("going to zone", zone)
         if not run_zone(camClient, clients, zone, col):
             print("aborting at zone", zone)
-            break
-
-    camClient.publish("camera/auto/complete", messagePub)
+            return
+#         
+#         
     if countList(colors_2d):
         for r, row in enumerate(colors_2d):
             for c, cell in enumerate(row):
                 sortMarbles(cell, c, limit=1)
-    else:
-        print("dumping colors")
-        dumpColors()
+#     else:
+#         print("dumping colors")
+#         dumpColors()
 
 if __name__ == "__main__":
     main()
             
-                
+              
+              
+            
 
 
 
