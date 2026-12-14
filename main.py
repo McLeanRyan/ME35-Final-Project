@@ -149,32 +149,48 @@ import numpy as np          # used by findColors()
 TOPIC_GO = "camera/controller/go"
 TOPIC_COMPLETE = "camera/auto/complete"
 TOPIC_DROP = "camera/auto/drop"
-TOPIC_DRIVE = "camera/auto/drive"
-TOPIC_TURN = "camera/auto/turn"   # spin speed, not an angle: robot spins in place at this
-                                  # signed speed (+ = CCW/left) until told 0
+TOPIC_DRIVE = "camera/auto/drive" # "left, right" wheel speeds; negative = that wheel backwards.
+                                  # The robot keeps doing this until the next command:
+                                  #   "s, s" = straight, "-s, s" = turn left, "s, -s" = turn right,
+                                  #   "0, 0" = stop
 TOPIC_IMAGE = "camera/auto/image" # findColors result for goal.jpg, as JSON
 CAMERA_SUBSCRIBE = [TOPIC_GO, TOPIC_COMPLETE]
 
 # Milan broker topics
-TOPIC_MILAN = "milan/command"   # TODO: set to the topic Milan actually publishes on
+TOPIC_MILAN = "goal"   # TODO: set to the topic Milan actually publishes on
 MILAN_SUBSCRIBE = [TOPIC_MILAN]
 
 COMMAND_QOS = 1                 # broker confirms each command (a lost "drive 0" would be bad)
 
 # ---- Driving settings ------------------------------------------------------
 LOOP_HZ = 20                    # loop passes per second
-DRIVE_SPEED = 30                # value sent on camera/auto/drive while driving
+DRIVE_SPEED = 50                # value sent on camera/auto/drive while driving
 DRIVE_THRESHOLD = 20            # px: close enough along an axis
 HEADING_TOL = 6                 # deg: stop spinning once facing within this
 DRIFT_TOL = 12                  # deg: stop and re-turn if heading drifts this far while driving
-TURN_SPEED_FAST = 25            # spin speed when far from the target heading
-TURN_SPEED_SLOW = 12            # spin speed within SLOW_ZONE of it (less overshoot)
+TURN_SPEED_FAST = 50            # spin speed when far from the target heading
+TURN_SPEED_SLOW = 25            # spin speed within SLOW_ZONE of it (less overshoot)
 SLOW_ZONE = 30                  # deg
-SPIN_DIRECTION = 1              # set to -1 if the robot spins the wrong way
+SPIN_DIRECTION = 1              # set to -1 if the robot turns the wrong way
 SETTLE_TIME = 0.3               # s: heading must stay within HEADING_TOL this long before driving
 TURN_WARN_AFTER = 8.0           # s: warn if a turn takes longer than this
 MAX_PASSES = 3                  # X-then-Y passes allowed to get both axes within DRIVE_THRESHOLD
 ROBOT_MAX_AGE = 0.3             # s: older robot poses count as "robot not visible"
+LINE_TOL = 20                   # px: allowed sideways distance from the lane (or from the line
+                                #     straight into a target) before steering back toward it
+LOOKAHEAD = 200                 # px: how gently to steer back (aim this far ahead on the line)
+MAX_STEER = 35                  # deg: steepest angle used to get back to the line
+ROBOT_HEADING_OFFSET = 180      # deg: which way the robot drives on "s, s", relative to its tag's
+                                # x-axis. 180 = it drives toward the tag's back. If the robot turns
+                                # correctly but then drives away from the target, change 0 <-> 180.
+
+PHOTO_DIR = os.path.dirname(os.path.abspath(__file__))   # where end-of-run photos are saved
+
+# The tracker reports the robot's heading as the direction "s, s" drives it
+if hasattr(tracker, "heading_offsets"):
+    tracker.heading_offsets[ROBOT_ID] = ROBOT_HEADING_OFFSET
+else:
+    print("WARNING: tracker has no heading_offsets - ROBOT_HEADING_OFFSET is not applied")
 
 
 def log(msg):
@@ -188,32 +204,34 @@ def wrap_deg(a):
 
 
 # ---- Robot commands --------------------------------------------------------
-# Each value is only sent when it changes, so the loop can call these every
-# pass without flooding the broker.
-last_speed = None   # last drive value sent
-last_spin = None    # last spin value sent
+# Every command is one "left, right" message on camera/auto/drive. A command is only
+# sent when it changes, so the loop can call these every pass without
+# flooding the broker; the robot keeps doing the last command it got.
+last_motion = None   # last (left, right) sent
 
 
-def send_drive(client, speed, force=False):
-    global last_speed
-    if force or speed != last_speed:
-        client.publish(TOPIC_DRIVE, speed, qos=COMMAND_QOS)
-        last_speed = speed
+def send_motion(client, left, right, force=False):
+    """Send "left, right" wheel speeds (negative = that wheel backwards)."""
+    global last_motion
+    if force or (left, right) != last_motion:
+        client.publish(TOPIC_DRIVE, f"{left}, {right}", qos=COMMAND_QOS)
+        last_motion = (left, right)
 
 
-def send_spin(client, speed, force=False):
-    """Spin in place: positive = counter-clockwise (left) as seen by the
-    camera, negative = clockwise, 0 = stop spinning."""
-    global last_spin
-    speed *= SPIN_DIRECTION
-    if force or speed != last_spin:
-        client.publish(TOPIC_TURN, speed, qos=COMMAND_QOS)
-        last_spin = speed
+def send_drive(client, speed):
+    """Drive straight: both wheels at speed (negative = reverse)."""
+    send_motion(client, speed, speed)
+
+
+def send_spin(client, speed):
+    """Turn in place: positive = counter-clockwise (left) as seen by the
+    camera, so the left wheel goes backwards and the right wheel forwards."""
+    s = speed * SPIN_DIRECTION
+    send_motion(client, -s, s)
 
 
 def stop_robot(client, force=False):
-    send_spin(client, 0, force)
-    send_drive(client, 0, force)
+    send_motion(client, 0, 0, force)
 
 
 def send_drop(client, value):
@@ -221,18 +239,48 @@ def send_drop(client, value):
 
 
 # ---- Navigation ------------------------------------------------------------
-# Same idea as set_motor_action: line up along X (direction HEADING_REF),
-# then along Y (HEADING_REF + 90). For each leg: turn to face the target
-# along that axis, drive, stop when close enough. Called once per loop pass;
-# the dict below remembers where it is between passes.
+# Every trip follows the lane - the line halfway between the top row of tags
+# (home, draw) and the row of drop zones - so the robot never cuts across a zone:
+#   1. drive up/down to the lane          (skipped if already on it)
+#   2. drive along the lane until level with the target
+#   3. turn and drive up/down into the target
+# Each leg: turn to face along that direction, drive, stop when close enough.
+# On the lane, and on the way into the target, the robot also holds its line:
+# if it drifts sideways more than LINE_TOL it aims back toward the line.
+# After the last leg it re-checks the sideways position and corrects it if the
+# robot drifted (MAX_PASSES). Called once per loop pass; the dict below
+# remembers where the trip is between passes.
 #
-# Turning is steered by the camera, not the wheel encoders: the robot spins
-# while the camera watches its heading, slows down near the target heading,
-# and stops once it's facing the right way. Wheel slip can't build up.
+# Turning is steered by the camera, not the wheel encoders: the robot is sent a
+# turn command ("-s, s" or "s, -s") and keeps turning while the camera watches its heading;
+# the camera slows it near the target heading and sends "0, 0" once it's facing
+# the right way. Wheel slip can't build up.
+
+ALONG, ACROSS = 0, 1   # leg directions: along the lane, or up/down across it
+
+
+def lane_y():
+    """Lane height: halfway between the top row of tags and the row of zones."""
+    top_row = (HOME_POS.y + DRAW_POS.y) / 2
+    zone_row = (Z1_POS.y + Z2_POS.y + Z3_POS.y) / 3
+    return (top_row + zone_row) / 2
+
+
+def lane_axis_deg():
+    """Heading of 'along the lane'. Uses the home tag (HEADING_REF), picking
+    whichever of its two axes is closer to the image's horizontal."""
+    a = math.radians(HEADING_REF)
+    return HEADING_REF if abs(math.cos(a)) >= abs(math.sin(a)) else HEADING_REF - 90
+
 
 def new_trip(name, pose):
-    return {"name": name, "x": pose.x, "y": pose.y,
-            "leg": 0,               # 0 = aligning X, 1 = aligning Y
+    tx, ty = pose.x, pose.y
+    return {"name": name, "x": tx, "y": ty,
+            # (direction, target x, target y, description, hold the line?)
+            "legs": [(ACROSS, tx, MIDLINE, "to the lane", False),
+                     (ALONG, tx, MIDLINE, "along the lane", True),
+                     (ACROSS, tx, ty, f"into {name}", True)],
+            "leg": 0,               # index into legs
             "turning": True,        # True = turning to face, False = driving
             "facing_since": None,   # when the heading first came within HEADING_TOL
             "turn_started": None,   # for the "turn is taking too long" warning
@@ -240,10 +288,18 @@ def new_trip(name, pose):
             "robot_lost": False}
 
 
-def axis_error(trip, robot, leg):
-    """Signed distance to the target along the X (leg 0) or Y (leg 1) axis."""
-    axis = math.radians(HEADING_REF + 90 * leg)
-    return (trip["x"] - robot.x) * math.cos(axis) - (trip["y"] - robot.y) * math.sin(axis)
+def axis_error(robot, direction, tx, ty):
+    """Signed distance from the robot to (tx, ty), measured along the lane
+    (ALONG) or across it (ACROSS)."""
+    a = math.radians(lane_axis_deg() + 90 * direction)
+    return (tx - robot.x) * math.cos(a) - (ty - robot.y) * math.sin(a)   # image y is down
+
+
+def side_offset(robot, axis_deg, tx, ty):
+    """Signed sideways distance from the robot to the line through (tx, ty)
+    running along axis_deg (positive = the line is to the left of +axis)."""
+    p = math.radians(axis_deg + 90)
+    return (tx - robot.x) * math.cos(p) - (ty - robot.y) * math.sin(p)
 
 
 def start_turning(client, trip, now):
@@ -265,26 +321,36 @@ def drive_step(client, trip, robot, now):
         log("robot visible again")
         trip["robot_lost"] = False
 
-    error = axis_error(trip, robot, trip["leg"])
+    direction, tx, ty, what, hold_line = trip["legs"][trip["leg"]]
+    error = axis_error(robot, direction, tx, ty)
 
-    # Close enough on this axis
+    # Close enough on this leg: move on to the next one
     if abs(error) <= DRIVE_THRESHOLD:
         start_turning(client, trip, now)
-        if trip["leg"] == 0:
-            trip["leg"] = 1
-            log(f"{trip['name']}: X aligned, now aligning Y")
+        trip["leg"] += 1
+        if trip["leg"] < len(trip["legs"]):
+            log(f"{trip['name']}: next leg - {trip['legs'][trip['leg']][3]}")
             return False
-        # Y done. The robot may have drifted in X on the way, so check again
-        if abs(axis_error(trip, robot, 0)) > DRIVE_THRESHOLD and trip["passes"] < MAX_PASSES:
-            trip["leg"], trip["passes"] = 0, trip["passes"] + 1
-            log(f"{trip['name']}: drifted in X, correcting")
+        # Last leg done. The robot may have drifted sideways on the way in, so check
+        if abs(axis_error(robot, ALONG, trip["x"], trip["y"])) > DRIVE_THRESHOLD \
+                and trip["passes"] < MAX_PASSES:
+            trip["legs"] += [(ALONG, trip["x"], trip["y"], "sideways correction", False),
+                             (ACROSS, trip["x"], trip["y"], f"into {trip['name']}", True)]
+            trip["passes"] += 1
+            log(f"{trip['name']}: drifted sideways, correcting")
             return False
         log(f"arrived at {trip['name']} ({robot.x:.0f}, {robot.y:.0f})")
         return True
 
-    # Which way to face: along the axis toward the target (forward or reversed)
-    axis = HEADING_REF + 90 * trip["leg"]
-    desired = axis if error > 0 else axis + 180
+    # Which way to face: along this leg's direction, toward the target (forward or reversed)
+    axis = lane_axis_deg() + 90 * direction
+    steer = 0.0
+    if hold_line:
+        # Drifted off the line? Aim back toward it, more steeply the further off it is
+        off = side_offset(robot, axis, tx, ty)
+        if abs(off) > LINE_TOL:
+            steer = max(-MAX_STEER, min(MAX_STEER, math.degrees(math.atan2(off, LOOKAHEAD))))
+    desired = axis + steer if error > 0 else axis + 180 - steer
     heading_error = wrap_deg(desired - robot.heading)
 
     # Driving: keep going while on course, otherwise stop and turn again
@@ -298,7 +364,7 @@ def drive_step(client, trip, robot, now):
     if trip["turn_started"] is None:
         trip["turn_started"] = now
     if abs(heading_error) <= HEADING_TOL:
-        send_spin(client, 0)
+        stop_robot(client)
         if trip["facing_since"] is None:
             trip["facing_since"] = now
         elif now - trip["facing_since"] >= SETTLE_TIME:   # still facing after settling: go
@@ -308,7 +374,6 @@ def drive_step(client, trip, robot, now):
 
     trip["facing_since"] = None
     speed = TURN_SPEED_FAST if abs(heading_error) > SLOW_ZONE else TURN_SPEED_SLOW
-    send_drive(client, 0)
     send_spin(client, speed if heading_error > 0 else -speed)
     if now - trip["turn_started"] > TURN_WARN_AFTER:
         log(f"turn taking long: still {heading_error:+.0f} deg off - is the robot spinning?")
@@ -346,9 +411,10 @@ def goals_ready():
     return True
 
 colors = { 
-    "yellow" : [243, 219, 138], #bgr
-    "black" : [62, 62, 62],
-    "blue" : [156, 211, 244],
+    "black" : [27, 27, 27],
+    "blue" : [24, 24, 255],
+    "green" :[27, 255, 27], 
+    "red": [255, 24, 24]
 }
 
 
@@ -406,7 +472,7 @@ def findColors(file):
 
 
 # ---- Goal image ------------------------------------------------------------
-GOAL_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "goal.jpg")
+GOAL_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "goal1.jpg")
 
 
 def send_goal_image(client):
@@ -419,6 +485,7 @@ def send_goal_image(client):
         names = findColors(GOAL_IMAGE)    # 3x3 list of colour names, row by row
     except Exception as e:
         log(f"findColors failed on goal.jpg: {type(e).__name__}: {e}")
+        
         return False
 
     payload = json.dumps(names)
@@ -429,6 +496,23 @@ def send_goal_image(client):
         pass
     log(f"sent {payload} on {TOPIC_IMAGE}")
     return True
+
+
+# ---- End-of-run photo ------------------------------------------------------
+def save_final_photo(tracker, label):
+    """Save a clean photo of the field - no tag outlines or labels - when a run
+    ends, as final_<label>_<date>_<time>.jpg next to this file."""
+    time.sleep(0.5)                                  # let the robot come to rest first
+    path = os.path.join(PHOTO_DIR, f"final_{label}_{time.strftime('%Y%m%d_%H%M%S')}.jpg")
+    try:
+        if tracker.snapshot(path) is None:
+            log("No camera frame available - final photo not saved")
+            return None
+    except Exception as e:                           # e.g. an older tracker without snapshot()
+        log(f"Could not save the final photo: {type(e).__name__}: {e}")
+        return None
+    log(f"Saved photo of the final state: {path}")
+    return path
 
 
 # ---- The state machine -----------------------------------------------------
@@ -514,20 +598,21 @@ def run(client, milan_client, tracker):
                     send_drop(client, 1)
                     set_state("DROPPING", f"at {plan[step][0]}, waiting for complete")
                 elif arrived and state == "RETURNING":
+                    save_final_photo(tracker, "run")
                     set_state("IDLE", "run complete")
                 elif arrived and state == "ABORTING":
                     send_drop(client, -1)
+                    save_final_photo(tracker, "aborted")
                     set_state("IDLE", "aborted run ended at home")
 
             time.sleep(max(0.0, 1.0 / LOOP_HZ - (time.time() - now)))
     finally:
-        # Never leave the robot moving: send both stops and wait until they've gone out
-        for topic in (TOPIC_TURN, TOPIC_DRIVE):
-            info = client.publish(topic, 0, qos=COMMAND_QOS)
-            try:
-                info.wait_for_publish(1.0)
-            except Exception:
-                pass
+        # Never leave the robot moving: send stop and wait until it has gone out
+        info = client.publish(TOPIC_DRIVE, "0, 0", qos=COMMAND_QOS)
+        try:
+            info.wait_for_publish(1.0)
+        except Exception:
+            pass
 
 
 def close_mqtt(c):
@@ -537,6 +622,7 @@ def close_mqtt(c):
 
 
 def main():
+    global MIDLINE                                     # set from the tag rows below
     client = mqtt_connect(CAMERA_IP, CAMERA_PORT)          # camera broker
     if client is None:
         raise SystemExit("No connection to the camera broker - not starting.")
@@ -549,6 +635,12 @@ def main():
             save_goals()
             if not goals_ready():
                 raise SystemExit(1)
+            # The lane the robot drives along: halfway between the top row of
+            # tags and the row of zones (replaces save_goals' MIDLINE)
+            MIDLINE = lane_y()
+            log(f"Lane (MIDLINE) at y = {MIDLINE:.0f}: top row y = "
+                f"{(HOME_POS.y + DRAW_POS.y) / 2:.0f}, zone row y = "
+                f"{(Z1_POS.y + Z2_POS.y + Z3_POS.y) / 3:.0f}")
             if not send_goal_image(client):
                 raise SystemExit("Could not send the goal image result - not starting.")
             log(f"Goals saved. HEADING_REF = {HEADING_REF:.1f} deg. "
