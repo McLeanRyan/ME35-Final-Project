@@ -164,12 +164,12 @@ COMMAND_QOS = 1                 # broker confirms each command (a lost "drive 0"
 
 # ---- Driving settings ------------------------------------------------------
 LOOP_HZ = 20                    # loop passes per second
-DRIVE_SPEED = 50                # value sent on camera/auto/drive while driving
+DRIVE_SPEED = 60                # value sent on camera/auto/drive while driving
 DRIVE_THRESHOLD = 20            # px: close enough along an axis
 HEADING_TOL = 6                 # deg: stop spinning once facing within this
 DRIFT_TOL = 12                  # deg: stop and re-turn if heading drifts this far while driving
-TURN_SPEED_FAST = 50            # spin speed when far from the target heading
-TURN_SPEED_SLOW = 25            # spin speed within SLOW_ZONE of it (less overshoot)
+TURN_SPEED_FAST = 60            # spin speed when far from the target heading
+TURN_SPEED_SLOW = 40            # spin speed within SLOW_ZONE of it (less overshoot)
 SLOW_ZONE = 30                  # deg
 SPIN_DIRECTION = 1              # set to -1 if the robot turns the wrong way
 SETTLE_TIME = 0.3               # s: heading must stay within HEADING_TOL this long before driving
@@ -184,6 +184,8 @@ ROBOT_HEADING_OFFSET = 180      # deg: which way the robot drives on "s, s", rel
                                 # x-axis. 180 = it drives toward the tag's back. If the robot turns
                                 # correctly but then drives away from the target, change 0 <-> 180.
 
+BACKUP_SPEED = 40               # reverse speed when backing out of a zone after a drop
+
 PHOTO_DIR = os.path.dirname(os.path.abspath(__file__))   # where end-of-run photos are saved
 
 # The tracker reports the robot's heading as the direction "s, s" drives it
@@ -191,6 +193,24 @@ if hasattr(tracker, "heading_offsets"):
     tracker.heading_offsets[ROBOT_ID] = ROBOT_HEADING_OFFSET
 else:
     print("WARNING: tracker has no heading_offsets - ROBOT_HEADING_OFFSET is not applied")
+
+
+def enable_clean_frames(tracker):
+    """Keep each camera frame before anything is drawn on it, so a clean photo
+    can be saved at the end of a run. Needed when the tracker has no snapshot()
+    of its own: wraps the tracker's per-frame step to store the frame first."""
+    if hasattr(tracker, "snapshot") or not hasattr(tracker, "_process"):
+        return
+    process = tracker._process
+
+    def process_and_keep(frame, t_cap):
+        tracker.clean_frame = frame            # raw camera frame, nothing drawn on it
+        process(frame, t_cap)
+
+    tracker._process = process_and_keep
+
+
+enable_clean_frames(tracker)
 
 
 def log(msg):
@@ -247,6 +267,8 @@ def send_drop(client, value):
 # Each leg: turn to face along that direction, drive, stop when close enough.
 # On the lane, and on the way into the target, the robot also holds its line:
 # if it drifts sideways more than LINE_TOL it aims back toward the line.
+# After a drop, the robot first backs straight out to the lane (no turning
+# inside the zone), so the next trip's first turn happens on the lane.
 # After the last leg it re-checks the sideways position and corrects it if the
 # robot drifted (MAX_PASSES). Called once per loop pass; the dict below
 # remembers where the trip is between passes.
@@ -273,13 +295,18 @@ def lane_axis_deg():
     return HEADING_REF if abs(math.cos(a)) >= abs(math.sin(a)) else HEADING_REF - 90
 
 
-def new_trip(name, pose):
+def new_trip(name, pose, back_out=False):
+    """back_out=True: the robot is in a zone after a drop, so it first reverses
+    straight out to the lane before turning."""
     tx, ty = pose.x, pose.y
+    # (direction, target x, target y, description, hold the line?, reverse?)
+    legs = [(ACROSS, tx, MIDLINE, "to the lane", False, False),
+            (ALONG, tx, MIDLINE, "along the lane", True, False),
+            (ACROSS, tx, ty, f"into {name}", True, False)]
+    if back_out:
+        legs.insert(0, (ACROSS, tx, MIDLINE, "backing out to the lane", False, True))
     return {"name": name, "x": tx, "y": ty,
-            # (direction, target x, target y, description, hold the line?)
-            "legs": [(ACROSS, tx, MIDLINE, "to the lane", False),
-                     (ALONG, tx, MIDLINE, "along the lane", True),
-                     (ACROSS, tx, ty, f"into {name}", True)],
+            "legs": legs,
             "leg": 0,               # index into legs
             "turning": True,        # True = turning to face, False = driving
             "facing_since": None,   # when the heading first came within HEADING_TOL
@@ -321,7 +348,7 @@ def drive_step(client, trip, robot, now):
         log("robot visible again")
         trip["robot_lost"] = False
 
-    direction, tx, ty, what, hold_line = trip["legs"][trip["leg"]]
+    direction, tx, ty, what, hold_line, reverse = trip["legs"][trip["leg"]]
     error = axis_error(robot, direction, tx, ty)
 
     # Close enough on this leg: move on to the next one
@@ -334,8 +361,8 @@ def drive_step(client, trip, robot, now):
         # Last leg done. The robot may have drifted sideways on the way in, so check
         if abs(axis_error(robot, ALONG, trip["x"], trip["y"])) > DRIVE_THRESHOLD \
                 and trip["passes"] < MAX_PASSES:
-            trip["legs"] += [(ALONG, trip["x"], trip["y"], "sideways correction", False),
-                             (ACROSS, trip["x"], trip["y"], f"into {trip['name']}", True)]
+            trip["legs"] += [(ALONG, trip["x"], trip["y"], "sideways correction", False, False),
+                             (ACROSS, trip["x"], trip["y"], f"into {trip['name']}", True, False)]
             trip["passes"] += 1
             log(f"{trip['name']}: drifted sideways, correcting")
             return False
@@ -351,12 +378,15 @@ def drive_step(client, trip, robot, now):
         if abs(off) > LINE_TOL:
             steer = max(-MAX_STEER, min(MAX_STEER, math.degrees(math.atan2(off, LOOKAHEAD))))
     desired = axis + steer if error > 0 else axis + 180 - steer
+    if reverse:
+        desired += 180          # backing out: the robot faces away from where it's going
     heading_error = wrap_deg(desired - robot.heading)
+    speed_now = -BACKUP_SPEED if reverse else DRIVE_SPEED
 
     # Driving: keep going while on course, otherwise stop and turn again
     if not trip["turning"]:
         if abs(heading_error) <= DRIFT_TOL:
-            send_drive(client, DRIVE_SPEED)
+            send_drive(client, speed_now)
             return False
         start_turning(client, trip, now)              # drifted or overshot
 
@@ -369,7 +399,7 @@ def drive_step(client, trip, robot, now):
             trip["facing_since"] = now
         elif now - trip["facing_since"] >= SETTLE_TIME:   # still facing after settling: go
             trip["turning"] = False
-            send_drive(client, DRIVE_SPEED)
+            send_drive(client, speed_now)
         return False
 
     trip["facing_since"] = None
@@ -377,6 +407,7 @@ def drive_step(client, trip, robot, now):
     send_spin(client, speed if heading_error > 0 else -speed)
     if now - trip["turn_started"] > TURN_WARN_AFTER:
         log(f"turn taking long: still {heading_error:+.0f} deg off - is the robot spinning?")
+        send_spin(client, speed if heading_error > 0 else -speed)
         trip["turn_started"] = now                    # warn again later
     return False
 
@@ -472,7 +503,7 @@ def findColors(file):
 
 
 # ---- Goal image ------------------------------------------------------------
-GOAL_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "goal1.jpg")
+GOAL_IMAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "goal.jpg")
 
 
 def send_goal_image(client):
@@ -505,10 +536,24 @@ def save_final_photo(tracker, label):
     time.sleep(0.5)                                  # let the robot come to rest first
     path = os.path.join(PHOTO_DIR, f"final_{label}_{time.strftime('%Y%m%d_%H%M%S')}.jpg")
     try:
-        if tracker.snapshot(path) is None:
+        if hasattr(tracker, "snapshot"):
+            saved = tracker.snapshot(path) is not None
+        else:
+            # Older tracker: use the frame kept by enable_clean_frames(), and
+            # un-mirror and lens-correct it the same way the live view does
+            frame = getattr(tracker, "clean_frame", None)
+            saved = frame is not None
+            if saved:
+                frame = frame.copy()
+                if getattr(tracker, "flip", False):
+                    frame = cv2.flip(frame, 1)
+                frame = cv2.undistort(frame, tracker.K, tracker.dist, None, tracker.new_K)
+                if not cv2.imwrite(path, frame):
+                    raise OSError(f"could not write {path}")
+        if not saved:
             log("No camera frame available - final photo not saved")
             return None
-    except Exception as e:                           # e.g. an older tracker without snapshot()
+    except Exception as e:
         log(f"Could not save the final photo: {type(e).__name__}: {e}")
         return None
     log(f"Saved photo of the final state: {path}")
@@ -562,20 +607,22 @@ def run(client, milan_client, tracker):
 
                 elif topic == TOPIC_COMPLETE and payload == "1":
                     if state == "DROPPING":
+                        # The robot is in the drop zone: back out to the lane first
                         step += 1
                         if step < len(plan):
-                            trip = new_trip(*plan[step])
-                            set_state("DRIVING", f"to {plan[step][0]}")
+                            trip = new_trip(*plan[step], back_out=True)
+                            set_state("DRIVING", f"backing out, then to {plan[step][0]}")
                         else:
-                            trip = new_trip("home", HOME_POS)
-                            set_state("RETURNING", "all drops done")
+                            trip = new_trip("home", HOME_POS, back_out=True)
+                            set_state("RETURNING", "all drops done - backing out, then home")
                     else:
                         log(f"complete 1 ignored in state {state}")
 
                 elif topic == TOPIC_COMPLETE and payload == "-1":
                     if state in ("DRIVING", "DROPPING"):
                         stop_robot(client, force=True)
-                        trip = new_trip("home", HOME_POS)
+                        # Aborted during a drop: the robot is in the zone, so back out first
+                        trip = new_trip("home", HOME_POS, back_out=(state == "DROPPING"))
                         set_state("ABORTING", "complete -1 received")
                     else:
                         log(f"complete -1 ignored in state {state}")
