@@ -30,12 +30,12 @@ clock = time.clock()
 
 
 # Wi-Fi credentials
-SSID="tufts_eecs"
-PASSWORD="foundedin1883"
+SSID=
+PASSWORD=
 
 
 # MQTT settings
-BROKER = "10.5.9.210"
+BROKER = 
 CLIENT_ID = "openmv_cam_1"
 TOPIC = b"openmv/test"
 
