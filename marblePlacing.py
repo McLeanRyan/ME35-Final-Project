@@ -1,9 +1,8 @@
-import network, json, neopixel
+import network, json
 import time
 from umqtt.simple import MQTTClient
 import ssl
-import secrets, finalProjcolorindex, FinalProjDrive
-from knn_color_classifier import ColorClassifier
+import secrets, FinalProjDrive
 from machine import Pin, PWM,  SoftI2C, ADC
 from time import ticks_diff, ticks_ms
 import veml6040
