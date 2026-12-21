@@ -41,7 +41,7 @@ CAMERA_TOPICS = ["camera/auto/image", "camera/auto/turn",
 MILAN_TOPICS  = ["milan/command"]
 PING_EVERY = 10  # seconds; detects a silently dead connection
 
-
+ZONES = ["A", "B", "C"]
 marbleIndex = 0
 slotState = [1] * 16
 fullSlotStateTotal = 16
@@ -54,6 +54,8 @@ dropAck = False
 newMove = False
 messagePub = b"1"
 camColors = []
+isLoaded = False
+t = 0
 #------------------------------------------------------------------------------------------------
 # COLOR SENSNG
 #-------------------------------------------------------------------------------------------------
@@ -179,6 +181,20 @@ def wait_for(clients, condition, label="", timeout_s=None, on_tick=None):
             print("timeout waiting for", label)
             return False
     return True
+def drain(clients, ms=300):
+    # Process whatever piled up on the sockets (e.g. repeated drop "1"s sent while
+    # the servos were busy) so it can't leak into the next zone.
+    start = ticks_ms()
+    while ticks_diff(ticks_ms(), start) < ms:
+        for c in clients:
+            try:
+                c.check_msg()
+            except Exception as e:
+                print("check_msg error:", repr(e))
+        time.sleep_ms(10)
+
+
+
 def execute_move(kind, value):
     parts = value.strip("()[] ").split(",")
     if kind == "drive":
@@ -196,11 +212,24 @@ def service_motion():
 #-------------------------------------------------------------------------------------------------
 # Marble helper functions
 #-------------------------------------------------------------------------------------------------
-def identifyWheel(clients, samples=3):
+def resolve_colors(seen):
+    """Turn one camera message (list of color names) into the color(s) it votes for."""
+    s = set(seen)
+    if not s:
+        return ["empty"]
+    if {"green", "blue", "black"} <= s:       # green + blue + black -> black
+        return ["black"]
+    if "blue" in s and ("green" in s or "black" in s):
+        return ["blue"]                       # green + blue, or black + blue -> blue
+    return list(s)                            # anything else: one vote per color seen
+
+
+def identifyWheel(clients, samples=1):
     global wheelID
     for i in range(16):
-        servoCircle.duty_u16(int(marbleStops[i] * 65535 / 20))
-        time.sleep_ms(50)
+        servoCircle.duty_u16(ms_to_duty(marbleStops[i]))
+        time.sleep_ms(2000)
+        drain(clients, 300)                   # discard messages sent while the wheel moved
 
         votes = {}
         for _ in range(samples):
@@ -208,18 +237,18 @@ def identifyWheel(clients, samples=3):
             if not wait_for(clients, lambda: camSeq != seq, "camera sample", 3):
                 continue                      # no new message, skip this sample
             seen = [str(c).lower() for c in camColors]
+            for c in resolve_colors(seen):
+                votes[c] = votes.get(c, 0) + 1
 
-            if "blue" in seen:                # blue+black together counts as blue
-                vote = "blue"
-            elif seen:
-                vote = seen[0]
+        if not votes:
+            wheelID[i] = "inconclusive"
+        else:
+            ranked = sorted(votes.items(), key=lambda kv: kv[1], reverse=True)
+            if len(ranked) > 1 and ranked[0][1] == ranked[1][1]:
+                wheelID[i] = "inconclusive"   # tie, don't guess
             else:
-                vote = "empty"
-            votes[vote] = votes.get(vote, 0) + 1
-
-        wheelID[i] = max(votes, key=votes.get) if votes else "inconclusive"
+                wheelID[i] = ranked[0][0]
         print("slot", i, "->", wheelID[i], votes)
-
 
 
 def countList(colors):
@@ -277,36 +306,85 @@ def increaseIndex():
 CHUTE_OFFSET = 3
 OPEN   = (2.3, 2.2, 2.23)     # per-servo open duty (ms), adjust
 CLOSED = (2.5, 2.5, 2.5)
+SERVO_MIN_MS = 0.53
+SERVO_MAX_MS = 2.45      # hard limits for the wheel; nothing is ever sent outside this
+CHUTE_OFFSET = -3
+LAST_STOP = 15
+def closeGates():
+    for s, ms in zip((servo1, servo2, servo3), CLOSED):
+        s.duty_u16(int(ms * 65535 / 20))
+        time.sleep(1)
+
+def ms_to_duty(ms):
+    ms = max(SERVO_MIN_MS, min(SERVO_MAX_MS, ms))      # clamp every command
+    return int(ms * 65535 / 20)
 
 def goto(stop_index):
-    servoCircle.duty_u16(int(marbleStops[stop_index] * 65535 / 20))
+    """Move the wheel to a stop. Returns False (and does not move) if out of range."""
+    if stop_index < 0 or stop_index > LAST_STOP:
+        print("stop", stop_index, "out of range, not moving")
+        return False
+    servoCircle.duty_u16(ms_to_duty(marbleStops[stop_index]))
+    
+    return True
+def can_reach(slot, k):
+    return 0 <= slot + CHUTE_OFFSET - k <= LAST_STOP
 
 def sortMarbles(color, chute, limit=None):
-    servo = (servo1, servo2, servo3)[chute % 3]
     k = chute % 3
+
+    servo = (servo1, servo2, servo3)[k]
+    color = str(color).lower()
     dropped = 0
+    stranded = []
+
     for i in range(16):
         if wheelID[i] != color:
             continue
-        target = i + CHUTE_OFFSET + k
-        if target > 15:
-            target = i - CHUTE_OFFSET + k     # or % 16 if the wheel is continuous 360
-            if target < 0:
-                print("slot", i, "can't reach chute", k)
-                continue
-        goto(target)
-        time.sleep(1)
-        servo.duty_u16(int(OPEN[k] * 65535 / 20))
-        time.sleep(1)
-        servo.duty_u16(int(CLOSED[k] * 65535 / 20))
+        if not can_reach(i, k):
+            stranded.append(i)
+            continue
+        if limit and dropped >= limit:
+            break
+        if wheelID[i] == color:
+            print(wheelID[i], color)
+
+
+        
+        goto(i + CHUTE_OFFSET - k)
+#         servoCircle
+        time.sleep(1)                                   # let the wheel settle
+        servo.duty_u16(ms_to_duty(OPEN[k]))
+# #         wiggle so it falls
+
+        servoCircle.duty_u16(ms_to_duty(marbleStops[i + CHUTE_OFFSET - k] - .02))
+        time.sleep(.5)
+        servoCircle.duty_u16(ms_to_duty(marbleStops[i + CHUTE_OFFSET - k]))
+        time.sleep(.5)
+        servoCircle.duty_u16(ms_to_duty(marbleStops[i + CHUTE_OFFSET - k] + .02))
+        time.sleep(.5)
+        servoCircle.duty_u16(ms_to_duty(marbleStops[i + CHUTE_OFFSET - k] - .02))
+        time.sleep(.5)
+        servoCircle.duty_u16(ms_to_duty(marbleStops[i + CHUTE_OFFSET - k]))
+        time.sleep(.5)
+        servoCircle.duty_u16(ms_to_duty(marbleStops[i + CHUTE_OFFSET - k] + .02))
+        time.sleep(.5)
+        servoCircle.duty_u16(ms_to_duty(marbleStops[i + CHUTE_OFFSET - k]))
+        time.sleep(.5)
+        servo.duty_u16(ms_to_duty(CLOSED[k]))
         time.sleep(0.5)
         wheelID[i] = "empty"
         dropped += 1
-        if limit and dropped >= limit:
-            break
+
+    if stranded:
+        print("sortMarbles", color, "chute", k, "can't reach slots", stranded)
     print("sortMarbles", color, "chute", k, "dropped", dropped)
     return dropped
-
+def drops_for_zone(col):
+    # (color, chute) pairs to drop at zone index `col`.
+    # Assumes zone A/B/C = grid column 0/1/2, and grid row r is dropped through chute r.
+    # Change this one function if your layout is different.
+    return [(row[col], r) for r, row in enumerate(colors_2d) if col < len(row)]
 # -------------------------------------------------------------------------------------------------------------
 # servos, Motors, and movement
 # -------------------------------------------------------------------------------------------------------------
@@ -326,78 +404,173 @@ def servoSetup():
     servoGate.duty_u16(int(0.5*65535/20))
     time.sleep(1)
 
-
-def run_zone(camClient, clients, zone, col):
+def run_zone(clients, zone, col):
     global dropAck
+    # 1. Start clean: no stale ack, no moves left over from the previous zone.
     dropAck = False
-    ok = wait_for(clients, lambda: dropAck,
-                  label=f"drop ack {zone}",
-                  on_tick=service_motion,
-                  timeout_s=120)
-    FinalProjDrive.drive(0, 0)
     moveQueue.clear()
-    if not ok:
-        return False
-    sortMarbles(dropZone[zone], col)
-    camClient.publish("camera/auto/complete", b"1")
+
+    # 2. Follow drive/turn commands until the camera acks that we're at this zone.
+    ok = wait_for(clients, lambda: dropAck,
+                  label="drop ack " + zone,
+                  on_tick=service_motion,
+                  timeout_s=DROP_ACK_TIMEOUT_S)
+    FinalProjDrive.drive(0, 0)              # always stop before touching the gates
+    moveQueue.clear()
+
+        # 3. Drop this zone's color (from Milan's command)
+    color = dropZone[zone]
+    print("zone", zone, "-> dropping one", color, "via chute", col)
+    if sortMarbles(color, col, limit=1) == 0:
+        print("zone", zone, "could not drop", color)
+        
+    servoGate.duty_u16(int(1.2*65535/20))
+    time.sleep(1)
+    servoGate.duty_u16(int(.5*65535/20))
+    time.sleep(1)
     return True
 
 
+def draw_image(clients):
+    """Stage 4: one stop per image row; chute c drops column c of that row."""
+    for r, row in enumerate(colors_2d):
+        for c, cell in enumerate(row):
+            if sortMarbles(cell, c, limit=1) == 0:
+                print("row", r, "col", c, "missing", cell)
+        finish_step(clients)
+    return True
+
+def service_all_motion():
+    while moveQueue:
+        kind, value = moveQueue.pop(0)
+        try:
+            execute_move(kind, value)
+        except Exception as e:
+            print("move failed:", repr(value), repr(e))
+            
+def drive_until_ack(clients, label):
+    """Run every drive/turn command as it arrives. The last command stays in effect
+    until a new one replaces it. Stops only when Ryan sends the ack. No timeout."""
+    global dropAck
+    dropAck = False                       # an ack from before this step doesn't count
+    print("driving until ack:", label)
+
+    wait_for(clients, lambda: dropAck, label="ack " + label,
+             on_tick=service_all_motion)  # timeout_s left out = wait forever
+
+    service_all_motion()                  # run anything that arrived with the ack
+    FinalProjDrive.drive(0, 0)            # then stop before touching the gates
+    moveQueue.clear()
+    return True
+
+
+
+def finish_step(clients):
+    """Discard anything that arrived during servo work, then tell Ryan this stop is done."""
+    global dropAck
+    drain(clients)
+    dropAck = False
+    moveQueue.clear()
+#     camClient.publish("camera/auto/complete", b"done")
+#     camClient.publish(COMPLETE_TOPIC, b"1")
+
+def sweep_gate_forever(step_ms=0.005, delay_ms=20):
+    t = 0
+
+    """Sweep the servo slowly min -> max -> min, forever. Stop it with Ctrl+C."""
+    pos = SERVO_MIN_MS
+    direction = 1
+    print("sweep")
+    while True:
+        t = t + 1
+        print(t)
+        if t > 50000:
+            return
+        servoCircle.duty_u16(ms_to_duty(pos))     # no extra * 65535/20
+        time.sleep_ms(delay_ms)
+        pos += direction * step_ms
+        if pos >= SERVO_MAX_MS:
+            pos = SERVO_MAX_MS
+            direction = -1
+        elif pos <= SERVO_MIN_MS:
+            pos = SERVO_MIN_MS
+            direction = 1
+
+
+
 def main():
-    global colors_2d
-    servo1.duty_u16(int(2.5*65535/20))
-    time.sleep(1)
-    servo2.duty_u16(int(2.5*65535/20))
-    time.sleep(1)
-    servo3.duty_u16(int(2.23*65535/20))
-    time.sleep(1)
+    global colors_2d, isLoaded
     global wheelID, camColors
-#     servoSetup()
+    servoSetup()
+    closeGates()                 # all three chutes closed (servo3 used to start open)
+    sweep_gate_forever()
     if not connect_wifi():
         return
-
+    
     camClient = mqtt_connect(b"autoBot-cam",   CAMERA_BROKER, CAMERA_TOPICS)
     milanClient = mqtt_connect(b"autoBot-milan", MILAN_BROKER,  MILAN_TOPICS)
     if not (camClient and milanClient):
         print("need both brokers, aborting")
         return
     clients = [camClient, milanClient]
+ 
+    camClient.publish("camera/auto/complete", b"waiting for image")
     wait_for(clients, lambda: len(colors_2d) >= 2, "image")
-    
+    camClient.publish("camera/auto/complete", b"have image")
+
     identifyWheel(clients)
     while not countList(colors_2d):
         print("bad")
         dumpColors()
+        closeGates()
+        sweep_gate_forever()
         time.sleep(5)
         identifyWheel(clients)
-        
-    
-    
-    wait_for(clients, lambda: dropZone != [], "dropZone")
 
-    for col, zone in enumerate(["A", "B", "C"]):
+
+    camClient.publish("camera/auto/complete", b"waiting for dropzone")
+    wait_for(clients, lambda: dropZone != [], "dropZone")
+    camClient.publish("camera/auto/complete", b"have dropzone")
+
+
+# Stage 3: drop zones A, B, C
+    for col, zone in enumerate(ZONES):
         print("going to zone", zone)
         if not run_zone(camClient, clients, zone, col):
             print("aborting at zone", zone)
+            FinalProjDrive.drive(0, 0)
+            closeGates()
+            camClient.publish("camera/auto/complete", b"aborted")
             return
-#         
-#         
-    if countList(colors_2d):
-        for r, row in enumerate(colors_2d):
-            for c, cell in enumerate(row):
-                sortMarbles(cell, c, limit=1)
-#     else:
-#         print("dumping colors")
-#         dumpColors()
+
+        servoGate.duty_u16(int(1.2*65535/20))
+        time.sleep(1)
+        camClient.publish("camera/auto/complete", b"1")
+
+
+        
+    if not drive_until_ack(clients, "drawing"):
+        abort("aborted going home")
+        return
+
+    # Stage 4: draw the image
+    print("drawing")
+    servoGate.duty_u16(int(.5*65535/20))
+    time.sleep(1)
+    if not draw_image():
+        abort("aborted while drawing")
+        return
+    servoGate.duty_u16(int(1.2*65535/20))
+    time.sleep(3)
+    closeGates()
+    camClient.publish("camera/auto/complete", b"1")
+    
+    
+    if not drive_until_ack(clients, "home"):
+        return
+
+
+    camClient.publish("camera/auto/complete", b"done")
 
 if __name__ == "__main__":
     main()
-            
-              
-              
-            
-
-
-
-
-
