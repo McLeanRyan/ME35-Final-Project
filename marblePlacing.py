@@ -141,30 +141,7 @@ def sub_cb(topic, msg):
 
     if len(moveQueue) > 10:        # don't let a backlog grow forever
         moveQueue.pop(0)
-
-# def mqtt_connect():
-#     try:
-#         client = MQTTClient(
-#             client_id=CLIENT_ID,
-#             server=BROKER,
-# #             server=MQTT_BROKER,
-#             port=MQTT_PORT,
-#             ssl_params={'server_hostname': MQTT_BROKER}  # Important for certificate validation
-#         )
-#         client.set_callback(sub_cb)
-#         client.connect()
-# #         client.subscribe(TOPIC_SUB) # change this to the topic you want to subscribe
-#         for topic in TOPIC_SUB:
-#             client.subscribe(topic.encode("utf-8"))
-# #         client.subscribe(TOPIC_SUB.encode("utf-8"))
-#         print("MQTT Connected successfully!")
-#         return client
-#     except OSError as e:
-#         print(f"MQTT Connection failed: {e}")
-#         return None
-#     except Exception as e:
-#         print(f"Unexpected error: {e}")
-#         return None
+ 
 def mqtt_connect(client_id, broker, topics, port=None):
     try:
         client = MQTTClient(
@@ -337,12 +314,12 @@ def sortMarbles(color, chute, limit=None):
 # Servo Setup
 def servoSetup():
     print("Set angle 1")
-#     servo1.duty_u16(int(2.5*65535/20))
-#     time.sleep(1)
-#     servo2.duty_u16(int(2.5*65535/20))
-#     time.sleep(1)
-#     servo3.duty_u16(int(2.23*65535/20))
-#     time.sleep(1)
+    servo1.duty_u16(int(2.5*65535/20))
+    time.sleep(1)
+    servo2.duty_u16(int(2.5*65535/20))
+    time.sleep(1)
+    servo3.duty_u16(int(2.23*65535/20))
+    time.sleep(1)
 
     servoCircle.duty_u16(int((marbleStops[0])*65535/20))
     time.sleep(1)
@@ -387,8 +364,7 @@ def main():
     clients = [camClient, milanClient]
     wait_for(clients, lambda: len(colors_2d) >= 2, "image")
     
-#     identifyWheel(clients)
-    wheelID =  ["red", "blue", "green", "green", "green", "red", "blue", "black", "green", "red", "blue", "black", "green", "red", "blue", "black", "green", "green"]
+    identifyWheel(clients)
     while not countList(colors_2d):
         print("bad")
         dumpColors()
